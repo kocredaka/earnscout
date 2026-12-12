@@ -51,6 +51,18 @@ export function scoreOpportunities(profile: Profile): ScoredOpportunity[] {
       reasons.push(`Needs ~${daysNeeded} days at your pace (-8)`);
     }
 
+    const interestWords = `${profile.interests} ${profile.task}`
+      .toLowerCase()
+      .split(/[^a-z]+/)
+      .filter((w) => w.length > 3);
+    const haystack = `${opp.name} ${opp.kind} ${opp.skills.join(" ")} ${opp.prizeNote}`.toLowerCase();
+    const interestHits = [...new Set(interestWords.filter((w) => haystack.includes(w)))];
+    if (interestHits.length > 0) {
+      const pts = Math.min(9, interestHits.length * 3);
+      score += pts;
+      reasons.push(`Matches your stated interests: ${interestHits.slice(0, 3).join(", ")} (+${pts})`);
+    }
+
     const risk = RISK_PENALTY[opp.verified];
     if (risk > 0) {
       score -= risk;
@@ -78,14 +90,50 @@ export function scamCheck(text: string): { rejected: boolean; hits: string[] } {
   return { rejected: hits.length > 0, hits };
 }
 
+export type DayPlan = { day: number; blocks: { opportunity: string; hours: number; focus: string }[] };
+
+const PHASES = [
+  "Verify it is still free and open on the official page, read the rules/eligibility, set up your account and workspace",
+  "Core work block: build / write / research the actual entry",
+  "Core work block: continue, then review against the judging criteria or listing requirements",
+  "Finish, polish, and submit before the deadline; save proof of submission",
+];
+
+/** Turn the ranked list into a concrete day-by-day schedule at the user's pace.
+ *  Deterministic on purpose: the schedule must exist even if the LLM is down. */
+export function buildDailyPlan(profile: Profile, ranked: ScoredOpportunity[], maxDays = 7): DayPlan[] {
+  const perDay = Math.max(0.5, profile.hoursPerDay);
+  const queue = ranked.slice(0, 5).map((o) => ({ name: o.name, remaining: o.hoursNeeded, total: o.hoursNeeded }));
+  const days: DayPlan[] = [];
+  let qi = 0;
+  for (let day = 1; day <= maxDays && qi < queue.length; day++) {
+    let budget = perDay;
+    const blocks: DayPlan["blocks"] = [];
+    while (budget > 0 && qi < queue.length) {
+      const item = queue[qi];
+      const hours = Math.min(budget, item.remaining);
+      const doneBefore = item.total - item.remaining;
+      const phaseIdx =
+        doneBefore === 0 ? 0 : item.remaining - hours <= 0 ? 3 : doneBefore / item.total < 0.6 ? 1 : 2;
+      blocks.push({ opportunity: item.name, hours: Math.round(hours * 10) / 10, focus: PHASES[phaseIdx] });
+      item.remaining -= hours;
+      budget -= hours;
+      if (item.remaining <= 0) qi++;
+    }
+    if (blocks.length > 0) days.push({ day, blocks });
+  }
+  return days;
+}
+
 export function buildPlanMarkdown(args: {
   profile: Profile;
   ranked: ScoredOpportunity[];
   fx: { idr: number; inr: number; date: string } | null;
   llmSummary: string | null;
+  onchain?: { label: string; address: string; hasCode: boolean; codeBytes: number; symbol?: string | null }[];
   runLog: { step: string; status: string; detail: string; ms: number }[];
 }): string {
-  const { profile, ranked, fx, llmSummary, runLog } = args;
+  const { profile, ranked, fx, llmSummary, onchain, runLog } = args;
   const top = ranked.slice(0, 5);
   const lines: string[] = [];
   lines.push(`# EarnScout action plan`);
@@ -122,6 +170,20 @@ export function buildPlanMarkdown(args: {
     lines.push(`- Official link: ${o.url}`);
     lines.push(`- Next action today: open the official link, confirm it is still free and open, then block ${Math.min(profile.hoursPerDay, o.hoursNeeded)}h to start.`);
   });
+  lines.push(``);
+  lines.push(`## Your day-by-day plan (${profile.hoursPerDay} h/day, next 7 days)`);
+  buildDailyPlan(profile, ranked).forEach((d) => {
+    lines.push(`- **Day ${d.day}:** ` + d.blocks.map((b) => `${b.hours}h on ${b.opportunity} — ${b.focus}`).join(" · "));
+  });
+  if (onchain && onchain.length > 0) {
+    lines.push(``);
+    lines.push(`## On-chain verification (read-only, BSC public RPC)`);
+    onchain.forEach((c) =>
+      lines.push(
+        `- ${c.label}: \`${c.address}\` — ${c.hasCode ? `deployed bytecode present (${c.codeBytes} bytes)${c.symbol ? `, symbol() = ${c.symbol}` : ""}` : "NO bytecode at this address — treat as unverified"}`,
+      ),
+    );
+  }
   lines.push(``);
   lines.push(`## Safety rules applied to every candidate`);
   SCAM_PATTERNS.forEach((p) => lines.push(`- Reject if: ${p.pattern}. ${p.reason}`));
