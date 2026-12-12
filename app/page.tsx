@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { buildPlanMarkdown, type Profile, type ScoredOpportunity } from "@/lib/agent";
+import { buildDailyPlan, buildPlanMarkdown, type Profile, type ScoredOpportunity } from "@/lib/agent";
 import { directTool } from "@/lib/direct-tools";
 
 const SKILL_OPTIONS = ["coding", "ai", "writing", "design", "content", "video", "crypto", "security", "data", "languages"];
@@ -21,10 +21,10 @@ type Fx = { idr: number; inr: number; date: string } | null;
 
 const INITIAL_STEPS: Step[] = [
   { id: "plan", title: "Plan the task", tool: "planner", status: "pending", detail: "Break the task into visible steps before touching any tool." },
-  { id: "search", title: "Hunt live signals (web search tool)", tool: "search", status: "pending", detail: "Query Hacker News Algolia for fresh hackathon / bounty signals.", editableInput: "free hackathon bounty prize" },
+  { id: "search", title: "Hunt live signals (web search tool)", tool: "search", status: "pending", detail: "Query Hacker News Algolia for fresh hackathon / bounty signals.", editableInput: "hackathon prize" },
   { id: "score", title: "Score & rank curated opportunities", tool: "score", status: "pending", detail: "Deterministic engine: skill match, prize density, time fit, verification level, scam-pattern rejection." },
   { id: "fx", title: "Convert prizes to your currency (FX tool)", tool: "fx", status: "pending", detail: "Live USD→IDR/INR from Frankfurter (ECB rates), with rate date shown." },
-  { id: "onchain", title: "Verify an on-chain contract (BSC RPC tool)", tool: "onchain", status: "pending", detail: "Read-only eth_getCode check: does the contract behind an opportunity actually exist on-chain?", editableInput: "0xbb4cdb9cbd36b01bd1cbaebf2de08d9173bc095c" },
+  { id: "onchain", title: "Verify an on-chain contract (BSC RPC tool)", tool: "onchain", status: "pending", detail: "Read-only eth_getCode + symbol()/decimals() checks on 2 live example contracts (WBNB + BSC USDT), or edit in your own address.", editableInput: "0xbb4cdb9cbd36b01bd1cbaebf2de08d9173bc095c" },
   { id: "llm", title: "Write the agent summary (LLM tool)", tool: "llm", status: "pending", detail: "Free LLM writes a grounded summary of the verified list. If it fails, the deterministic plan still ships — and says so." },
   { id: "approve", title: "Your approval before creating the artifact", tool: "approval", status: "pending", detail: "Nothing public or irreversible happens without you. Review the ranked list, then approve to generate your action-plan file." },
   { id: "artifact", title: "Create the checkable artifact", tool: "artifact", status: "pending", detail: "Generate the downloadable action plan + run log. This file is the proof the task finished." },
@@ -42,8 +42,15 @@ export default function Home() {
   const [llmSummary, setLlmSummary] = useState<string | null>(null);
   const [planMd, setPlanMd] = useState<string>("");
   const [history, setHistory] = useState<{ at: string; task: string; top: string }[]>([]);
+  const [signals, setSignals] = useState<{ title: string; url: string; points: number; date: string; scam: { rejected: boolean; hits: string[] } }[]>([]);
+  const [onchainChecks, setOnchainChecks] = useState<{ label: string; address: string; hasCode: boolean; codeBytes: number; symbol?: string | null; decimals?: number | null; verdict: string }[]>([]);
+  const [kindFilter, setKindFilter] = useState("all");
+  const [verifiedOnly, setVerifiedOnly] = useState(false);
+  const [runSummary, setRunSummary] = useState<{ totalMs: number; toolsOk: number; toolsTotal: number } | null>(null);
+  const stepRef = useRef<Map<string, Step>>(new Map());
   const stateRef = useRef({ ranked: [] as ScoredOpportunity[], fx: null as Fx, llmSummary: null as string | null });
   const approvalRef = useRef<((ok: boolean) => void) | null>(null);
+  const onchainChecksRef = useRef<typeof onchainChecks>([]);
 
   useEffect(() => {
     try {
@@ -53,6 +60,10 @@ export default function Home() {
   }, []);
 
   function patchStep(id: string, patch: Partial<Step>) {
+    // Keep a ref mirror so the artifact run log reads final step states,
+    // not the stale closure captured when the run started.
+    const cur = stepRef.current.get(id) ?? INITIAL_STEPS.find((x) => x.id === id)!;
+    stepRef.current.set(id, { ...cur, ...patch });
     setSteps((prev) => prev.map((s) => (s.id === id ? { ...s, ...patch } : s)));
   }
 
@@ -92,15 +103,19 @@ export default function Home() {
         return true;
       }
       if (id === "search") {
-        const q = step?.editableInput || "free hackathon bounty prize";
+        const q = step?.editableInput || "hackathon prize";
         const r = await callTool("search", { query: q });
         if (!r.ok) throw new Error(r.error || "search failed");
-        const hits = r.result.hits as { title: string; points: number; date: string; scam: { rejected: boolean } }[];
+        const hits = r.result.hits as typeof signals;
+        setSignals(hits);
         const clean = hits.filter((h) => !h.scam.rejected);
+        const broadened = r.result.queryUsed && r.result.queryUsed !== q
+          ? ` Query "${q}" returned too few signals, so the agent broadened to "${r.result.queryUsed}" (tried: ${(r.result.tried ?? []).join(" → ")}).`
+          : "";
         patchStep(id, {
           status: "done",
           ms: r.ms,
-          detail: `${r.result.source}: ${hits.length} live signals for "${q}", ${clean.length} passed the scam-pattern filter. Latest: ${clean.slice(0, 3).map((h) => `"${h.title}" (${h.date})`).join(" · ") || "none"}`,
+          detail: `${r.result.source}: ${hits.length} live signals, ${clean.length} passed the scam-pattern filter.${broadened} Latest: ${clean.slice(0, 3).map((h) => `"${h.title}" (${h.date})`).join(" · ") || "none"}`,
         });
         return true;
       }
@@ -134,10 +149,13 @@ export default function Home() {
         const addr = step?.editableInput || "0xbb4cdb9cbd36b01bd1cbaebf2de08d9173bc095c";
         const r = await callTool("onchain", { address: addr });
         if (!r.ok) throw new Error(r.error || "on-chain check failed");
+        const checks = r.result.checks as typeof onchainChecks;
+        onchainChecksRef.current = checks;
+        setOnchainChecks(checks);
         patchStep(id, {
           status: "done",
           ms: r.ms,
-          detail: `${r.result.source}: ${addr} → ${r.result.hasCode ? `deployed bytecode present (${r.result.codeBytes} bytes)` : "NO bytecode"}. ${r.result.verdict}`,
+          detail: `${r.result.source}: ` + checks.map((c) => `${c.label.split(" — ")[0]} ${c.address.slice(0, 10)}… → ${c.hasCode ? `${c.codeBytes} bytes bytecode, symbol()=${c.symbol ?? "?"}, decimals=${c.decimals ?? "?"}` : "NO bytecode — unverified"}`).join(" · "),
         });
         return true;
       }
@@ -172,13 +190,19 @@ export default function Home() {
     setRunning(true);
     setPlanMd("");
     setLlmSummary(null);
+    setSignals([]);
+    setOnchainChecks([]);
+    setRunSummary(null);
+    stepRef.current = new Map(INITIAL_STEPS.map((s) => [s.id, { ...s }]));
     stateRef.current = { ranked: [], fx: null, llmSummary: null };
     setSteps((prev) => prev.map((s) => ({ ...s, status: "pending", ms: undefined })));
     const profile: Profile = { task, skills, hoursPerDay, capitalUsd: 0, interests };
 
-    for (const id of ["plan", "search", "score", "fx", "onchain", "llm"]) {
-      await runStep(id, profile);
-    }
+    await runStep("plan", profile);
+    // Independent tools run in parallel; each step still reports its own
+    // status/latency, and one failure never blocks the others.
+    await Promise.all(["search", "score", "fx", "onchain"].map((id) => runStep(id, profile)));
+    await runStep("llm", profile);
 
     // Approval gate — the artifact is only created after the user approves.
     patchStep("approve", { status: "waiting-approval", detail: "Review the ranked opportunities below. Approve to generate your downloadable action plan, or stop here — nothing has been created or shared yet." });
@@ -194,7 +218,8 @@ export default function Home() {
 
     patchStep("artifact", { status: "running" });
     const t0 = Date.now();
-    const runLog = steps
+    const finalSteps = INITIAL_STEPS.map((s) => stepRef.current.get(s.id) ?? s);
+    const runLog = finalSteps
       .filter((s) => s.id !== "artifact")
       .map((s) => ({ step: s.title, status: s.status, detail: s.detail, ms: s.ms ?? 0 }));
     const md = buildPlanMarkdown({
@@ -202,6 +227,7 @@ export default function Home() {
       ranked: stateRef.current.ranked,
       fx: stateRef.current.fx,
       llmSummary: stateRef.current.llmSummary,
+      onchain: onchainChecksRef.current,
       runLog,
     });
     setPlanMd(md);
@@ -215,6 +241,12 @@ export default function Home() {
       task,
       top: stateRef.current.ranked[0]?.name ?? "-",
     };
+    const toolSteps = finalSteps.filter((s) => ["search", "score", "fx", "onchain", "llm"].includes(s.id));
+    setRunSummary({
+      totalMs: finalSteps.reduce((a, s) => a + (s.ms ?? 0), 0),
+      toolsOk: toolSteps.filter((s) => s.status === "done").length,
+      toolsTotal: toolSteps.length,
+    });
     setHistory((prev) => {
       const next = [entry, ...prev].slice(0, 10);
       try { localStorage.setItem("earnscout-history", JSON.stringify(next)); } catch {}
@@ -327,10 +359,88 @@ export default function Home() {
         </>
       )}
 
+      {runSummary && (
+        <div className="card">
+          <b>Run finished.</b> <span className="small">
+            {runSummary.toolsOk}/{runSummary.toolsTotal} tools succeeded · total tool time {(runSummary.totalMs / 1000).toFixed(1)}s ·
+            cost to you: <b>$0</b> (every API used is free and keyless) · artifact below is your checkable proof.
+          </span>
+        </div>
+      )}
+
+      {signals.length > 0 && (
+        <>
+          <h2>Live signals the agent found (web search tool)</h2>
+          <div className="card">
+            {signals.slice(0, 6).map((h, i) => (
+              <p className="small" key={i} style={{ margin: "5px 0" }}>
+                {h.scam.rejected ? <span className="bad">✗ rejected (scam pattern)</span> : <span className="good">✓ passed filter</span>}{" "}
+                {h.url ? <a href={h.url} target="_blank" rel="noreferrer">{h.title}</a> : h.title} · {h.date} · {h.points} pts
+              </p>
+            ))}
+            <p className="small">Signals are leads, not endorsements — EarnScout ranks only its curated, free-entry list below and labels everything else unverified.</p>
+          </div>
+        </>
+      )}
+
+      {onchainChecks.length > 0 && (
+        <>
+          <h2>On-chain verification (read-only, BSC)</h2>
+          {onchainChecks.map((c) => (
+            <div className="card" key={c.address}>
+              <div style={{ fontWeight: 700 }}>{c.label}</div>
+              <p className="small" style={{ margin: "4px 0" }}>
+                <code>{c.address}</code><br />
+                {c.hasCode
+                  ? <span className="good">✓ deployed bytecode ({c.codeBytes} bytes) · symbol() = {c.symbol ?? "?"} · decimals = {c.decimals ?? "?"}</span>
+                  : <span className="bad">✗ no bytecode — treat as unverified</span>}
+              </p>
+              <p className="small" style={{ margin: 0 }}>{c.verdict} Read-only: EarnScout never asks you to sign or send anything.</p>
+            </div>
+          ))}
+        </>
+      )}
+
+      {ranked.length > 0 && (
+        <>
+          <h2>Your day-by-day plan ({hoursPerDay} h/day)</h2>
+          <div className="card">
+            {buildDailyPlan({ task, skills, hoursPerDay, capitalUsd: 0, interests }, ranked).map((d) => (
+              <p className="small" key={d.day} style={{ margin: "5px 0" }}>
+                <b>Day {d.day}:</b> {d.blocks.map((b) => `${b.hours}h on ${b.opportunity} — ${b.focus}`).join(" · ")}
+              </p>
+            ))}
+          </div>
+        </>
+      )}
+
       {ranked.length > 0 && (
         <>
           <h2>Ranked free opportunities {fx && <span className="small">(1 USD = Rp{fx.idr.toLocaleString()} / ₹{fx.inr}, {fx.date})</span>}</h2>
-          {ranked.slice(0, 6).map((o) => (
+          <div className="card">
+            <div className="row">
+              <div>
+                <label>Filter by type</label>
+                <select value={kindFilter} onChange={(e) => setKindFilter(e.target.value)}>
+                  <option value="all">All types</option>
+                  {[...new Set(ranked.map((o) => o.kind))].map((k) => (
+                    <option key={k} value={k}>{k}</option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label>Verification</label>
+                <button className={`chip ${verifiedOnly ? "on" : ""}`} onClick={() => setVerifiedOnly((v) => !v)}>
+                  Curated only {verifiedOnly ? "✓" : ""}
+                </button>
+                <p className="small" style={{ margin: "6px 0 0" }}>Every entry is free ($0 capital) by construction — anything asking for a deposit or fee is rejected before ranking.</p>
+              </div>
+            </div>
+          </div>
+          {ranked
+            .filter((o) => (kindFilter === "all" || o.kind === kindFilter) && (!verifiedOnly || o.verified === "curated"))
+            .slice(0, 6)
+            .map((o) => (
             <div className="card" key={o.id}>
               <div className="opp-head">
                 <div>
@@ -377,6 +487,14 @@ export default function Home() {
           </div>
         </>
       )}
+
+      <h2>How EarnScout works</h2>
+      <div className="card">
+        <p className="small" style={{ margin: "4px 0" }}><b>1. Plan first.</b> The agent shows its steps before touching any tool; you can edit a step&apos;s input and re-run just that step.</p>
+        <p className="small" style={{ margin: "4px 0" }}><b>2. Real tools, not vibes.</b> Live web search (Hacker News Algolia, with query broadening if a search comes back empty), live FX (Frankfurter/ECB), read-only on-chain checks (BSC RPC), and a free LLM that may only summarize the verified list.</p>
+        <p className="small" style={{ margin: "4px 0" }}><b>3. Honest fallback.</b> If the LLM or any tool fails, the deterministic scoring engine still finishes the task and the run log says exactly what failed.</p>
+        <p className="small" style={{ margin: "4px 0" }}><b>4. Your approval, then an artifact.</b> Nothing is created until you approve; the result is a downloadable action plan with a day-by-day schedule and the full run log — checkable, not just chat.</p>
+      </div>
 
       <footer>
         EarnScout never asks for a seed phrase, a deposit, or an entry fee, and never presents an
